@@ -41,24 +41,83 @@ test('live publishers select reviewed environments, previews use no environment 
   assert.equal(sync.on.release, undefined);
 });
 
-test('environment preflight rejects non-main refs, missing environments, unreviewed and unrestricted environments', () => {
+test('environment preflight requires review and exactly one main branch rule before deployment', () => {
   const check = workflow('verify-release-environment').jobs.verify.steps[0];
-  const run = (ref: string, reviewers: string[], restricted = true, missing = false) => {
+  assert.equal(check.if, "inputs.environment != ''");
+  const mainRule = { type: 'branch', name: 'main' };
+  const run = ({
+    ref = 'refs/heads/main', reviewers = ['owner'], restricted = true, missing = '',
+    rules = [mainRule], total = 0,
+  } = {}) => {
     const config = JSON.stringify({
       deployment_branch_policy: { custom_branch_policies: restricted },
       protection_rules: [{ type: 'required_reviewers', reviewers }],
     });
-    const script = 'gh() { ' + (missing ? 'return 1' : 'echo "$CONFIG"') + '; }\n' + check.run;
+    const script = `
+      gh() {
+        case "$1 $2" in
+          "api repos/nexu-io/opendesign-tv/environments/macos-signing")
+            [[ "$MISSING" != environment ]] || return 1
+            echo "$CONFIG" ;;
+          "api repos/nexu-io/opendesign-tv/environments/macos-signing/deployment-branch-policies")
+            [[ "$MISSING" != policies ]] || return 1
+            echo "$POLICIES" ;;
+          *) return 1 ;;
+        esac
+      }
+    ` + check.run;
     return spawnSync('bash', ['-eo', 'pipefail', '-c', script], {
-      env: { PATH: process.env.PATH, GITHUB_REPOSITORY: 'nexu-io/opendesign-tv', GITHUB_REF: ref, ENVIRONMENT: 'macos-signing', CONFIG: config },
-    }).status;
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH, GITHUB_REPOSITORY: 'nexu-io/opendesign-tv', GITHUB_REF: ref,
+        ENVIRONMENT: 'macos-signing', CONFIG: config, MISSING: missing,
+        POLICIES: JSON.stringify({ total_count: total || rules.length, branch_policies: rules }),
+      },
+    });
   };
-  const main = 'refs/heads/main';
-  assert.equal(run(main, ['owner']), 0);
-  for (const ref of ['refs/heads/Main', 'refs/heads/dev', 'refs/tags/main']) assert.notEqual(run(ref, ['owner']), 0);
-  assert.notEqual(run(main, []), 0);
-  assert.notEqual(run(main, ['owner'], false), 0);
-  assert.notEqual(run(main, ['owner'], true, true), 0);
+  assert.equal(run().status, 0);
+  for (const ref of ['refs/heads/Main', 'refs/heads/dev', 'refs/tags/main']) assert.equal(run({ ref }).status, 1);
+  assert.equal(run({ reviewers: [] }).status, 1);
+  assert.equal(run({ restricted: false }).status, 1);
+  const missing = run({ missing: 'environment' });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stdout, /::error::.*macos-signing.*Settings.*Environments/);
+  assert.equal(run({ missing: 'policies' }).status, 1);
+  assert.equal(run({ total: 2 }).status, 1, 'additional rules on another page');
+  const tag = { type: 'tag', name: 'main' };
+  for (const rules of [[], [tag], [mainRule, tag], ...['*', 'dev', 'Main'].map(name => [{ type: 'branch', name }])]) {
+    const invalid = run({ rules });
+    assert.equal(invalid.status, 1, JSON.stringify(rules));
+    assert.match(invalid.stdout, /::error::.*macos-signing.*main.*tag/);
+  }
+});
+
+test('the migration keeps the organization team ID available to Mac and test-channel sync', () => {
+  const guide = readFileSync('docs/releasing-desktop.md', 'utf8');
+  assert.match(guide, /合并前.*三个.*环境/);
+  assert.match(guide, /保留组织级.*APPLE_TEAM_ID.*测试渠道/);
+  assert.doesNotMatch(guide, /\| `macos-signing` \|.*APPLE_TEAM_ID/);
+  assert.match(guide, /\| `desktop-production-release` \|.*APPLE_TEAM_ID/);
+  const upload = sync.jobs.sync.steps.find((s: { id?: string }) => s.id === 'upload');
+  assert.equal(upload.env.APPLE_TEAM_ID, '${{ secrets.APPLE_TEAM_ID }}');
+  assert.equal(release.jobs.sync.secrets, undefined);
+  assert.equal(sync.on.workflow_call.secrets, undefined);
+});
+
+test('warmup exercises the Mac archive and assisted Windows installer with its actual icon', async () => {
+  const { warmupOptions } = await import('../desktop/scripts/warm-electron-cache.mjs');
+  const config = parse(readFileSync('desktop/electron-builder.yml', 'utf8'));
+  const mac = warmupOptions('darwin');
+  assert.deepEqual(mac.mac, config.mac.target.map((t: { target: string }) => t.target));
+  assert.equal(mac.config.mac?.identity, null);
+  assert.equal(mac.config.mac?.notarize, false);
+  const win = warmupOptions('win32');
+  assert.deepEqual(win.win, ['nsis']);
+  assert.equal(win.config.nsis?.oneClick, config.nsis.oneClick);
+  assert.equal(win.config.nsis?.allowToChangeInstallationDirectory, config.nsis.allowToChangeInstallationDirectory);
+  assert.equal(win.config.win?.icon, resolve('desktop', config.win.icon));
+  assert.deepEqual(warmupOptions('linux').linux, ['AppImage']);
+  assert.throws(() => warmupOptions('unknown'), /Unsupported/);
 });
 
 test('only hosted Macs may sign, including test jobs, and candidate jobs have no cache writer', () => {
@@ -118,6 +177,8 @@ test('signing scratch directory and temporary keychains are cleaned after succes
       source scripts/ci/macos-signing-temp.sh
       test "$APP_BUILDER_TMP_DIR" = "$TMPDIR"
       touch "$TMPDIR/cert.p12" "$TMPDIR/signing.keychain-db"
+      mkdir "$TMPDIR/nested path"
+      touch "$TMPDIR/nested path/other.keychain"
       exit ${code}
     `;
     const result = spawnSync('bash', ['-c', script], {
@@ -125,7 +186,7 @@ test('signing scratch directory and temporary keychains are cleaned after succes
       env: { PATH: process.env.PATH, RUNNER_TEMP: dir, RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'macOS', GITHUB_REF: 'refs/heads/main' },
     });
     assert.equal(result.status, code, result.stderr);
-    assert.equal(result.stdout.trim(), 'delete-keychain');
+    assert.equal(result.stdout.trim(), 'delete-keychain\ndelete-keychain');
     assert.deepEqual(readdirSync(dir), []);
   }
 });

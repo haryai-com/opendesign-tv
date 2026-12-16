@@ -9,11 +9,9 @@ signing_dir=$(mktemp -d "$RUNNER_TEMP/opentv-signing.XXXXXXXX")
 export APP_BUILDER_TMP_DIR="$signing_dir" TMPDIR="$signing_dir"
 cleanup_signing_keychain() {
   local keychain
-  for keychain in "$signing_dir"/*.keychain "$signing_dir"/*.keychain-db; do
-    if [[ -f "$keychain" ]]; then
-      security delete-keychain "$keychain" || true
-    fi
-  done
+  while IFS= read -r -d '' keychain; do
+    security delete-keychain "$keychain" || true
+  done < <(find "$signing_dir" -type f \( -name '*.keychain' -o -name '*.keychain-db' \) -print0)
   rm -rf "$signing_dir"
 }
 trap cleanup_signing_keychain EXIT

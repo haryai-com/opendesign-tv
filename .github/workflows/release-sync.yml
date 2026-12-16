@@ -122,6 +122,8 @@ jobs:
         id: upload
         if: env.DRY_RUN == 'false'
         env:
+          # The test installer pins the same team that signs the Mac app.
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           LATEST_RELEASE: ${{ steps.prepare.outputs.latest_release }}
           BUCKET: ${{ vars.CLOUDFLARE_R2_RELEASES_BUCKET }}
           ENDPOINT: ${{ vars.CLOUDFLARE_R2_RELEASES_URL }}

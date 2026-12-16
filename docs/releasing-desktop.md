@@ -4,20 +4,22 @@
 
 ## 首次启用审批环境
 
-工作流可以先合并。管理员完成以下迁移前，暂停签名、发布和同步，取消仍在排队或等待审批的旧运行。不要重新运行旧版工作流。
+**合并前，管理员须先建好下表前三个受保护环境并填入对应的 Secrets。** 缺少环境或规则不符合要求时，预检会在申请审批前停止，签名候选、正式发布、同步及技能发布将无法运行。无签名构建和预演仍可运行。
 
 1. 仓库管理员在 GitHub 的 Settings → Environments 创建下表前三个环境。每个环境的 Deployment branches and tags 选 Selected branches and tags，只添加类型为 Branch 的 `main`，不加 tag。Required reviewers 指定发布负责人（建议与现有 `windows-signing` 相同）或指定的独立审批人。建议禁止自审和管理员绕过，确保触发人之外有可用审批人。审批前核对 SHA、候选运行、目标渠道和具体操作，生产操作另需发布负责人逐项授权及公司审批。
-2. 确认规则生效后，在相应环境中配置同名 Secrets。轮换曾在常驻机器或仓库级可用的凭据，撤销旧凭据，删除仓库级副本并取消该仓库对同名组织级 Secrets 的访问。仅增加环境 Secret 仍会让其他工作流读取旧值。管理员还需清理自建 Mac 的历史签名材料，限制该 runner 只运行无发布凭据的测试，并为测试启用一次性 VM 或快照重置。
-3. 核对下表及缓存配置。预演不选择发布环境。首次受控运行前，先核对测试分支的签名请求会被拒绝，确认预演没有发布审批和写入步骤。实际签名、缓存写入、发布及同步分别获得授权后再验证。
+2. 合并前，确认保护规则生效，再从现有 Apple 签名和公证凭据来源、仓库的 R2 发布及飞书 Secrets 配置下表中的同名项。技能发布使用单独签发的密钥。旧工作流运行结束前保留其访问权限。
+3. **保留组织级 `APPLE_TEAM_ID` 及本仓库的访问权限。** Mac 验签和测试渠道同步必须使用同一个 Team ID。手动运行可读取组织级值。通过 `workflow_call` 调用的工作流不会自动继承组织 Secrets，因此在 `desktop-production-release` 也配置同值，确保测试渠道生成的 `install.sh` 使用正确的签名身份。变更团队时同步更新两处。
+4. 合并后，等旧版运行结束，不要重跑旧版工作流，轮换签名、公证、R2 及通知凭据。删除迁入环境的仓库级旧副本，并仅撤销本仓库对表中四项 Apple 签名及公证凭据的组织级访问。清理自建 Mac 的历史签名材料，限定其运行无发布凭据的测试，使用一次性 VM 或快照重置。
+5. 先验证非 main 签名请求被拒绝，预演无审批和写入。实际签名、缓存写入、发布及同步分别获得授权后再验证。
 
 | Environment | 环境 Secrets | 允许的用途 |
 | --- | --- | --- |
-| `macos-signing` | `APPLE_SIGNING_CERTIFICATE_BASE64`、`APPLE_SIGNING_CERTIFICATE_PASSWORD`、`APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_TEAM_ID` | main 的 Mac 测试签名、正式签名和公证 |
-| `desktop-production-release` | `CLOUDFLARE_R2_RELEASES_AK`、`CLOUDFLARE_R2_RELEASES_SK`，启用通知时另放 `FEISHU_DESKTOP_NOTIFY_WEBHOOK` 和可选的 `FEISHU_DESKTOP_NOTIFY_SECRET` | GitHub 草稿、替换、发布和 R2 同步。只有同步作业使用 R2 凭据 |
+| `macos-signing` | `APPLE_SIGNING_CERTIFICATE_BASE64`、`APPLE_SIGNING_CERTIFICATE_PASSWORD`、`APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD` | main 的 Mac 测试签名、正式签名和公证 |
+| `desktop-production-release` | `CLOUDFLARE_R2_RELEASES_AK`、`CLOUDFLARE_R2_RELEASES_SK`、与组织级一致的 `APPLE_TEAM_ID`，启用通知时另放 `FEISHU_DESKTOP_NOTIFY_WEBHOOK` 和可选的 `FEISHU_DESKTOP_NOTIFY_SECRET` | GitHub 草稿、替换、发布和 R2 同步。只有同步作业使用 R2 凭据 |
 | `skills-production-release` | `CLOUDFLARE_R2_SKILLS_AK`、`CLOUDFLARE_R2_SKILLS_SK` | 仅限 [技能目录](SKILL_MARKETPLACE.md) 的 `open-tv/skills/`。先确认权限不能写桌面更新路径，无法隔离时暂停发布 |
 | `windows-signing`（已有） | `CERTUM_EMAIL`、`CERTUM_OTP` | 保持 main 和人工审批限制，核对 `WINDOWS_SIGNER=ssign`、`WINDOWS_PUBLISHER` |
 
-不要把缓存写密钥放入签名环境。保留 `ci-cache-write` 的 main 限制及 `CLOUDFLARE_R2_CI_CACHE_WRITE_AK`、`CLOUDFLARE_R2_CI_CACHE_WRITE_SK`、`CLOUDFLARE_R2_CI_CACHE_BUCKET`、`CLOUDFLARE_R2_CI_CACHE_URL`。确认仓库级 `CLOUDFLARE_R2_CI_CACHE_PUBLIC_ORIGIN` 指向受信任的只读源，测试档和签名档均能访问。只有预热任务写入 release 缓存。锁文件、媒体配方变更合入 main 时自动检查缓存。首次迁移需从 main 手动运行 Cache maintenance，关闭 `prune_closed_pr_caches`，启用 `warm_media_cache` 和 `warm_electron_cache`。检查四个平台的上传或命中日志，再在候选包日志核对原生平台和架构、SHA-256、媒体源记录及签名作业的 npm 命中情况。切换 Apple 芯片的 `macos-15` 和 `macos-26` 应复用缓存，两个系统的 FFmpeg 和 FFprobe 均应通过 `vtool` 的 `minos 12.0` 校验。
+不要把缓存写密钥放入签名环境。保留 `ci-cache-write` 的 main 限制及 `CLOUDFLARE_R2_CI_CACHE_WRITE_AK`、`CLOUDFLARE_R2_CI_CACHE_WRITE_SK`、`CLOUDFLARE_R2_CI_CACHE_BUCKET`、`CLOUDFLARE_R2_CI_CACHE_URL`。如未配置仓库级 `CLOUDFLARE_R2_CI_CACHE_PUBLIC_ORIGIN`，保留仓库级只读凭据 `CLOUDFLARE_R2_CI_CACHE_READ_AK`、`CLOUDFLARE_R2_CI_CACHE_READ_SK` 和缓存桶、端点配置，确保测试档和签名档均能访问。只有预热任务写入 release 缓存。锁文件、媒体配方变更合入 main 时自动检查缓存。首次迁移需从 main 手动运行 Cache maintenance，关闭 `prune_closed_pr_caches`，启用 `warm_media_cache` 和 `warm_electron_cache`。检查四个平台的上传或命中日志，再在候选包日志核对原生平台和架构、SHA-256、媒体源记录及签名作业的 npm 命中情况。切换 Apple 芯片的 `macos-15` 和 `macos-26` 应复用缓存，两个系统的 FFmpeg 和 FFprobe 均应通过 `vtool` 的 `minos 12.0` 校验。
 
 ## 只下载单平台测试包
 
