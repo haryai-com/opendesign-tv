@@ -89,6 +89,9 @@ jobs:
         (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.warm_media_cache == true)
       )
     name: warm-media (${{ matrix.runner }}, ${{ matrix.arch }})
+    concurrency:
+      group: warm-media-${{ matrix.runner }}-${{ matrix.arch }}
+      cancel-in-progress: false
     environment: ci-cache-write
     strategy:
       fail-fast: false
@@ -172,6 +175,9 @@ jobs:
         (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.warm_electron_cache == true)
       )
     name: warm-electron (${{ matrix.runner }}, ${{ matrix.arch }})
+    concurrency:
+      group: warm-electron-${{ matrix.runner }}-${{ matrix.arch }}
+      cancel-in-progress: false
     environment: ci-cache-write
     strategy:
       fail-fast: false

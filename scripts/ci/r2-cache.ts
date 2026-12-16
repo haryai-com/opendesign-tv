@@ -17,6 +17,7 @@ export interface CacheManifest {
   namespace: CacheNamespace;
   key: string;
   sha256: string;
+  archiveBySha256?: true;
   size: number;
   paths: string[];
   commit: string;
@@ -206,7 +207,7 @@ export interface RestoreOptions {
 }
 
 export async function restoreCache(opts: RestoreOptions): Promise<{ hit: boolean; reason?: string; manifest?: CacheManifest }> {
-  const { archiveKey, manifestKey } = objectKeys(opts.channel, opts.namespace, opts.key);
+  const { prefix, archiveKey, manifestKey } = objectKeys(opts.channel, opts.namespace, opts.key);
   const work = mkdtempSync(join(tmpdir(), 'opentv-r2-restore-'));
   try {
     const manifestPath = join(work, 'manifest.json');
@@ -237,7 +238,9 @@ export async function restoreCache(opts: RestoreOptions): Promise<{ hit: boolean
     }
 
     const archivePath = join(work, 'archive.tar.gz');
-    const foundArchive = await opts.backend.get(archiveKey, archivePath);
+    // Older manifests used a fixed object name. Never accept arbitrary paths from a manifest.
+    const archive = manifest.archiveBySha256 ? `${prefix}/${manifest.sha256}.tar.gz` : archiveKey;
+    const foundArchive = await opts.backend.get(archive, archivePath);
     if (!foundArchive) {
       return { hit: false, reason: 'archive-not-found' };
     }
@@ -273,7 +276,7 @@ export interface SaveOptions {
 }
 
 export async function saveCache(opts: SaveOptions): Promise<{ status: 'uploaded' | 'exists' | 'empty'; manifest?: CacheManifest }> {
-  const { archiveKey, manifestKey } = objectKeys(opts.channel, opts.namespace, opts.key);
+  const { prefix, manifestKey } = objectKeys(opts.channel, opts.namespace, opts.key);
   const absBase = resolve(opts.baseDir);
   const safePaths = opts.paths.map(assertSafeRelativePath);
   const existingPaths = safePaths.filter((rel) => existsSync(join(absBase, rel)));
@@ -283,6 +286,9 @@ export async function saveCache(opts: SaveOptions): Promise<{ status: 'uploaded'
 
   const work = mkdtempSync(join(tmpdir(), 'opentv-r2-save-'));
   try {
+    const manifestPath = join(work, 'manifest.json');
+    if (await opts.backend.get(manifestKey, manifestPath)) return { status: 'exists' };
+
     const archivePath = join(work, 'archive.tar.gz');
     runTar(['-czf', archivePath, '-C', absBase, ...existingPaths]);
     const size = statSync(archivePath).size;
@@ -293,20 +299,27 @@ export async function saveCache(opts: SaveOptions): Promise<{ status: 'uploaded'
       namespace: opts.namespace,
       key: opts.key,
       sha256,
+      archiveBySha256: true,
       size,
       paths: existingPaths,
       commit: opts.commit || '',
       ref: opts.ref || '',
       createdAt: new Date().toISOString(),
     };
-    const manifestPath = join(work, 'manifest.json');
     writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
 
-    // Upload archive first so readers never observe a manifest without its archive.
-    const archiveStatus = await opts.backend.put(archiveKey, archivePath, 'application/gzip');
-    const manifestStatus = await opts.backend.put(manifestKey, manifestPath, 'application/json');
-    const status = archiveStatus === 'exists' && manifestStatus === 'exists' ? 'exists' : 'uploaded';
-    return { status, manifest };
+    // Each writer publishes its exact bytes before racing for the single immutable manifest.
+    // A retry after an interrupted upload can safely produce a different tarball.
+    const archiveKey = `${prefix}/${sha256}.tar.gz`;
+    if (await opts.backend.put(archiveKey, archivePath, 'application/gzip') === 'exists') {
+      const existing = join(work, 'existing.tar.gz');
+      if (!await opts.backend.get(archiveKey, existing) ||
+          statSync(existing).size !== size || await sha256File(existing) !== sha256) {
+        throw new Error('Existing cache archive does not match its digest. Refusing to publish the manifest.');
+      }
+    }
+    const status = await opts.backend.put(manifestKey, manifestPath, 'application/json');
+    return status === 'exists' ? { status } : { status, manifest };
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { parse } from 'yaml';
-import { desktopCache } from '../scripts/ci/desktop-cache.ts';
+import { cachePathsToSave, desktopCache } from '../scripts/ci/desktop-cache.ts';
 
 function workflow(name: string) {
   return parse(readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8'));
@@ -152,6 +152,11 @@ test('R2 restores precede npm ci and maintenance warms matching targets independ
   for (const step of [pkg.steps[install], checks]) assert.equal(step.env.ELECTRON_SKIP_BINARY_DOWNLOAD, '1');
   const warm = maintenance.jobs['warm-electron-cache'];
   assert.equal(warm.environment, 'ci-cache-write');
+  for (const kind of ['media', 'electron']) {
+    const group = maintenance.jobs[`warm-${kind}-cache`].concurrency;
+    assert.equal(group.group, 'warm-' + kind + '-${{ matrix.runner }}-${{ matrix.arch }}');
+    assert.equal(group['cancel-in-progress'], false);
+  }
   assert.ok(maintenance.on.push.paths.includes('desktop/package-lock.json'));
   assert.ok(maintenance.on.push.paths.includes('package-lock.json'));
   assert.deepEqual(warm.strategy.matrix.include.map((m: { runner: string }) => m.runner).sort(),
@@ -206,6 +211,18 @@ test('desktop caches use native targets, separate both architectures and isolate
   assert.equal(npm.baseDir, join('temp', 'opentv-npm'));
   assert.deepEqual(npm.paths, ['_cacache']);
   assert.match(desktopCache('media', 'linux', 'x64').key, /^linux-x64-/);
+});
+
+test('Mac saves Electron even when the packager needed no additional builder tools', t => {
+  const home = mkdtempSync(join(tmpdir(), 'mac-cache-test-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const layout = desktopCache('electron', 'darwin', 'arm64', home);
+  const paths = () => cachePathsToSave('electron', 'darwin', layout);
+  assert.throws(paths, /Missing cache path: electron/);
+  mkdirSync(join(layout.baseDir, 'electron'), { recursive: true });
+  assert.deepEqual(paths(), ['electron']);
+  mkdirSync(join(layout.baseDir, 'electron-builder'));
+  assert.deepEqual(paths(), ['electron', 'electron-builder']);
 });
 
 test('media cache verifies both archive contents and the source records against the recipe', t => {

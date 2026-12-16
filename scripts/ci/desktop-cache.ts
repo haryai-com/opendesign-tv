@@ -26,16 +26,26 @@ export function desktopCache(namespace: CacheNamespace, platform = process.platf
   return { key, baseDir, paths };
 }
 
+export function cachePathsToSave(namespace: CacheNamespace, platform = process.platform,
+  layout = desktopCache(namespace, platform)) {
+  return layout.paths.filter(path => {
+    if (existsSync(join(layout.baseDir, path))) return true;
+    // Some Mac toolchains can finish packaging without downloading builder helpers.
+    if (namespace === 'electron' && platform === 'darwin' && path === 'electron-builder') return false;
+    throw new Error(`Missing cache path: ${path}`);
+  });
+}
+
 if (import.meta.main) {
   const [command, name] = process.argv.slice(2);
   const namespace = assertValidNamespace(name);
-  const { key, baseDir, paths } = desktopCache(namespace);
+  const layout = desktopCache(namespace);
+  const { key, baseDir } = layout;
   const args = [command, '--channel', 'release', '--namespace', namespace, '--key', key, '--base-dir', baseDir];
   if (command === 'save') {
     if (!process.env.AWS_ACCESS_KEY_ID || !process.env.AWS_SECRET_ACCESS_KEY ||
         !process.env.R2_CACHE_BUCKET || !process.env.R2_CACHE_ENDPOINT) throw new Error('Missing R2 cache write configuration');
-    for (const path of paths) {
-      if (!existsSync(join(baseDir, path))) throw new Error(`Missing cache path: ${path}`);
+    for (const path of cachePathsToSave(namespace, process.platform, layout)) {
       args.push('--path', path);
     }
     args.push('--strict');

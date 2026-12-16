@@ -17,6 +17,7 @@ import {
   restoreCache,
   saveCache,
   type CacheBackend,
+  type SaveOptions,
 } from '../scripts/ci/r2-cache.ts';
 
 function memoryBackend(): { backend: CacheBackend; objects: Map<string, Buffer> } {
@@ -130,7 +131,7 @@ test('restoreCache fails closed on sha256 mismatch or missing manifest', async (
     assert.equal(miss.hit, false);
     assert.equal(miss.reason, 'manifest-not-found');
 
-    await saveCache({
+    const saved = await saveCache({
       channel: 'release',
       namespace: 'electron',
       key: 'corrupt-key',
@@ -140,7 +141,7 @@ test('restoreCache fails closed on sha256 mismatch or missing manifest', async (
     });
 
     // Flip one byte in the archive while preserving size.
-    const archiveKey = 'release/electron/v1/corrupt-key/archive.tar.gz';
+    const archiveKey = `release/electron/v1/corrupt-key/${saved.manifest!.sha256}.tar.gz`;
     const raw = Buffer.from(objects.get(archiveKey)!);
     raw[raw.length - 1] ^= 0xff;
     objects.set(archiveKey, raw);
@@ -154,6 +155,15 @@ test('restoreCache fails closed on sha256 mismatch or missing manifest', async (
     });
     assert.equal(bad.hit, false);
     assert.equal(bad.reason, 'sha256-mismatch');
+
+    // Existing R2 caches still have the fixed archive name and no format flag.
+    raw[raw.length - 1] ^= 0xff;
+    const legacy = objectKeys('release', 'electron', 'corrupt-key');
+    objects.set(legacy.archiveKey, raw);
+    objects.set(legacy.manifestKey, Buffer.from(JSON.stringify({ ...saved.manifest, archiveBySha256: undefined })));
+    assert.equal((await restoreCache({
+      channel: 'release', namespace: 'electron', key: 'corrupt-key', baseDir: dstRoot, backend,
+    })).hit, true);
   } finally {
     rmSync(srcRoot, { recursive: true, force: true });
     rmSync(dstRoot, { recursive: true, force: true });
@@ -236,4 +246,82 @@ test('resolveReadBackend/resolveWriteBackend degrade cleanly when unconfigured a
   assert.equal(parsed.channel, 'release');
   assert.equal(parsed.namespace, 'media');
   assert.deepEqual(parsed.paths, ['desktop/.media', 'desktop/media.sha256']);
+});
+
+test('an interrupted upload cannot leave the next manifest pointing to stale bytes', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'opentv-cache-interrupted-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { backend } = memoryBackend();
+  const options: SaveOptions = { channel: 'release', namespace: 'electron', key: 'retry', baseDir: root, paths: ['file'], backend };
+  writeFileSync(join(root, 'file'), 'old');
+  await assert.rejects(saveCache({
+    ...options,
+    backend: { ...backend, async put(key, path, type) {
+      if (key.endsWith('manifest.json')) throw new Error('interrupted');
+      return backend.put(key, path, type);
+    } },
+  }), /interrupted/);
+  writeFileSync(join(root, 'file'), 'replacement');
+  assert.equal((await saveCache(options)).status, 'uploaded');
+  const dest = join(root, 'dest');
+  assert.equal((await restoreCache({ ...options, baseDir: dest })).hit, true);
+  assert.equal(readFileSync(join(dest, 'file'), 'utf8'), 'replacement');
+});
+
+test('concurrent cache writers publish only the winning manifest and its own archive', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'opentv-cache-race-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { backend } = memoryBackend();
+  const options: SaveOptions = { channel: 'release', namespace: 'media', key: 'race', baseDir: root, paths: ['file'], backend };
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  writeFileSync(join(root, 'file'), 'slow');
+  const slow = saveCache({ ...options, commit: 'slow', backend: {
+    ...backend,
+    async put(key, path, type) {
+      if (key.endsWith('manifest.json')) {
+        started.resolve();
+        await resume.promise;
+      }
+      return backend.put(key, path, type);
+    },
+  } });
+  await started.promise;
+  writeFileSync(join(root, 'file'), 'fast');
+  const fast = await saveCache({ ...options, commit: 'fast' });
+  resume.resolve();
+  assert.equal((await slow).status, 'exists');
+  assert.equal(fast.status, 'uploaded');
+  const dest = join(root, 'dest');
+  const restored = await restoreCache({ ...options, baseDir: dest });
+  assert.equal(restored.hit, true);
+  assert.equal(restored.manifest?.commit, 'fast');
+  assert.equal(readFileSync(join(dest, 'file'), 'utf8'), 'fast');
+});
+
+test('an existing archive must match its digest before a writer can publish a manifest', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'opentv-cache-existing-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, 'file'), 'payload');
+  const { backend, objects } = memoryBackend();
+  const opts: SaveOptions = { channel: 'release', namespace: 'npm', key: 'digest', baseDir: root, paths: ['file'], backend };
+  const { manifestKey } = objectKeys(opts.channel, opts.namespace, opts.key);
+  for (const corrupt of [true, false]) {
+    const write = saveCache({ ...opts, backend: {
+      ...backend,
+      async put(key, path, type) {
+        if (key === manifestKey) return backend.put(key, path, type);
+        const bytes = readFileSync(path);
+        if (corrupt) bytes[0] ^= 1;
+        objects.set(key, bytes);
+        return 'exists';
+      },
+    } });
+    if (corrupt) {
+      await assert.rejects(write, /does not match its digest/);
+      assert.equal(objects.has(manifestKey), false);
+    } else {
+      assert.equal((await write).status, 'uploaded');
+    }
+  }
 });
