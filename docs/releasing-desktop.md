@@ -2,6 +2,23 @@
 
 以下用 `0.1.1` 举例。换版本时，把示例中的 `0.1.1` 改成目标版本。命令从仓库根目录执行，使用已登录且有仓库权限的 GitHub CLI。安装包由 GitHub Actions 构建、整理和上传。
 
+## 首次启用审批环境
+
+工作流可以先合并。管理员完成以下迁移前，暂停签名、发布和同步，取消仍在排队或等待审批的旧运行。不要重新运行旧版工作流。
+
+1. 仓库管理员在 GitHub 的 Settings → Environments 创建下表前三个环境。每个环境的 Deployment branches and tags 选 Selected branches and tags，只添加类型为 Branch 的 `main`，不加 tag。Required reviewers 指定发布负责人（建议与现有 `windows-signing` 相同）或指定的独立审批人。建议禁止自审和管理员绕过，确保触发人之外有可用审批人。审批前核对 SHA、候选运行、目标渠道和具体操作，生产操作另需发布负责人逐项授权及公司审批。
+2. 确认规则生效后，在相应环境中配置同名 Secrets。轮换曾在常驻机器或仓库级可用的凭据，撤销旧凭据，删除仓库级副本并取消该仓库对同名组织级 Secrets 的访问。仅增加环境 Secret 仍会让其他工作流读取旧值。管理员还需清理自建 Mac 的历史签名材料，限制该 runner 只运行无发布凭据的测试，并为测试启用一次性 VM 或快照重置。
+3. 核对下表及缓存配置。预演不选择发布环境。首次受控运行前，先核对测试分支的签名请求会被拒绝，确认预演没有发布审批和写入步骤。实际签名、缓存写入、发布及同步分别获得授权后再验证。
+
+| Environment | 环境 Secrets | 允许的用途 |
+| --- | --- | --- |
+| `macos-signing` | `APPLE_SIGNING_CERTIFICATE_BASE64`、`APPLE_SIGNING_CERTIFICATE_PASSWORD`、`APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_TEAM_ID` | main 的 Mac 测试签名、正式签名和公证 |
+| `desktop-production-release` | `CLOUDFLARE_R2_RELEASES_AK`、`CLOUDFLARE_R2_RELEASES_SK`，启用通知时另放 `FEISHU_DESKTOP_NOTIFY_WEBHOOK` 和可选的 `FEISHU_DESKTOP_NOTIFY_SECRET` | GitHub 草稿、替换、发布和 R2 同步。只有同步作业使用 R2 凭据 |
+| `skills-production-release` | `CLOUDFLARE_R2_SKILLS_AK`、`CLOUDFLARE_R2_SKILLS_SK` | 仅限 [技能目录](SKILL_MARKETPLACE.md) 的 `open-tv/skills/`。先确认权限不能写桌面更新路径，无法隔离时暂停发布 |
+| `windows-signing`（已有） | `CERTUM_EMAIL`、`CERTUM_OTP` | 保持 main 和人工审批限制，核对 `WINDOWS_SIGNER=ssign`、`WINDOWS_PUBLISHER` |
+
+不要把缓存写密钥放入签名环境。保留 `ci-cache-write` 的 main 限制及 `CLOUDFLARE_R2_CI_CACHE_WRITE_AK`、`CLOUDFLARE_R2_CI_CACHE_WRITE_SK`、`CLOUDFLARE_R2_CI_CACHE_BUCKET`、`CLOUDFLARE_R2_CI_CACHE_URL`。确认仓库级 `CLOUDFLARE_R2_CI_CACHE_PUBLIC_ORIGIN` 指向受信任的只读源，测试档和签名档均能访问。只有预热任务写入 release 缓存。锁文件、媒体配方变更合入 main 时自动检查缓存。首次迁移需从 main 手动运行 Cache maintenance，关闭 `prune_closed_pr_caches`，启用 `warm_media_cache` 和 `warm_electron_cache`。检查四个平台的上传或命中日志，再在候选包日志核对原生平台和架构、SHA-256、媒体源记录及签名作业的 npm 命中情况。切换 Apple 芯片的 `macos-15` 和 `macos-26` 应复用缓存，两个系统的 FFmpeg 和 FFprobe 均应通过 `vtool` 的 `minos 12.0` 校验。
+
 ## 只下载单平台测试包
 
 在可信分支上运行以下命令。将 `test_platform` 设为 `windows`（默认）、`mac-arm64` 或 `linux`，只构建所选平台。同一个非 main 分支再次触发会取消旧候选构建，包括其他平台。main 的每次构建独立运行。
@@ -11,7 +28,7 @@ gh workflow run desktop-candidate.yml -R github.com/nexu-io/opendesign-tv --ref 
   -f profile=test -f test_platform=windows -f api_env=test
 ```
 
-在 Actions 运行页下载以 `test-` 开头的产物。Windows 测试包不签名、无需审批。Mac 测试包要求 `sign=true`，使用 Developer ID 签名，跳过公证。测试档忽略 `include_mac_x64`、`include_linux` 和 `notarize`。首次启动可能出现系统拦截提示，请参阅运行摘要。
+在 Actions 运行页下载以 `test-` 开头的产物。Windows 测试包不签名、无需审批。Mac 测试包必须改用 `--ref main`，要求 `sign=true` 和 `macos-signing` 审批，使用 Developer ID 签名，跳过公证。测试档忽略 `include_mac_x64`、`include_linux` 和 `notarize`。首次启动可能出现系统拦截提示，请参阅运行摘要。
 
 `profile` 控制打包流程，`api_env` 独立控制应用连接的环境，默认仍为 `prod`。单平台测试包不能用于发布。以下步骤使用默认的 `profile=release`。
 
@@ -69,7 +86,7 @@ gh run list -R github.com/nexu-io/opendesign-tv --workflow desktop-candidate.yml
 
 ### 在 CI 内发布并同步
 
-将 `RUN_ID` 设为成功的 main 候选运行 ID，从 main 触发。以下命令先预演，核对摘要中的提交和文件并获得发布批准后才将 `dry_run` 改为 `false`。预演不会创建 Release，也不会调用同步工作流。
+将 `RUN_ID` 设为成功的 main 候选运行 ID，从 main 触发。以下命令先预演，核对摘要中的提交和文件并获得发布批准后才将 `dry_run` 改为 `false`。预演不会创建 Release，也不会调用同步工作流。实际发布和后续同步分别使用 `desktop-production-release`，请依次查看两项作业的审批状态。
 
 ```sh
 gh workflow run desktop-release.yml -R github.com/nexu-io/opendesign-tv --ref main \
@@ -111,13 +128,13 @@ SHA256SUMS.txt
 
 ## 4. 确认发布和 R2 同步
 
-使用 CI 自动发布时直接查看同一次运行的 `sync` 作业。若选择保留草稿，在草稿中勾选「Set as the latest release」，确认未勾选预发布，再点「Publish release」。发布会自动触发 [Sync desktop release](https://github.com/nexu-io/opendesign-tv/actions/workflows/release-sync.yml)。
+使用 CI 自动发布时直接查看同一次运行的 `sync` 作业。若选择保留草稿，在草稿中勾选「Set as the latest release」，确认未勾选预发布，再点「Publish release」。发布事件来自 tag。Request desktop sync 仅提交同步请求，随后请查看 main 上另一次需要审批的 [Sync desktop release](https://github.com/nexu-io/opendesign-tv/actions/workflows/release-sync.yml)。
 
 确认对应 tag 的运行成功，并在摘要中核对 R2 已更新。正式版文件位于 `stable/0.1.1/`。同步还会更新 `stable/latest.json`、两个更新源 `stable/latest-mac.yml` 和 `stable/latest.yml`，以及 `stable/latest/` 下的三个固定下载地址。
 
 正式版和测试版分别在 R2 的 `opentv/desktop/stable/<版本号>/` 和 `opentv/desktop/test/<版本号>/` 保留全套文件，包括更新清单、Mac ZIP、所有 blockmap 和 `SHA256SUMS.txt`。工作流逐个核对版本文件的公网响应和大小，完成本次 R2 写入后，将安装包的 SHA-256 写入 GitHub Release 正文末尾（已有校验段落会更新），再删除 GitHub 上的更新文件和校验清单。核对 GitHub 附件只剩 Apple 芯片 DMG、Intel DMG、Windows setup.exe，以及构建 Linux 时的 AppImage。
 
-自动同步缺少 R2 配置或未确认写入成功时会报错，不清理附件、不发通知。此时 GitHub Release 已发布，修复配置后单独重试同步。手动补写缺配置时仍可跳过 R2。仓库 Actions 变量 `DESKTOP_RELEASE_PRUNE=false` 可关闭自动发布和手动同步时的正文更新与清理。手动同步也可单次传 `-f prune_github=false`。两处默认均开启。
+自动同步缺少 R2 配置或未确认写入成功时会报错，不清理附件、不发通知。此时 GitHub Release 已发布，修复配置后单独重试同步。未请求通知的手动补写缺配置时仍可跳过 R2。仓库 Actions 变量 `DESKTOP_RELEASE_PRUNE=false` 可关闭自动发布和手动同步时的正文更新与清理。手动同步也可单次传 `-f prune_github=false`。两处默认均开启。
 
 ### 预演、重跑与补写
 

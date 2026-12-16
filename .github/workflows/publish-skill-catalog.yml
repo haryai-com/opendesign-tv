@@ -13,10 +13,18 @@ on:
         required: false
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
+  verify-environment:
+    uses: ./.github/workflows/verify-release-environment.yml
+    with:
+      environment: ${{ github.event.inputs.dry_run == 'false' && 'skills-production-release' || '' }}
+
   publish:
+    needs: verify-environment
+    environment: ${{ github.event.inputs.dry_run == 'false' && 'skills-production-release' || '' }}
     if: github.repository == 'nexu-io/opendesign-tv' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -64,14 +72,9 @@ jobs:
           HAS_SKILLS_AK: ${{ secrets.CLOUDFLARE_R2_SKILLS_AK != '' }}
           HAS_SKILLS_SK: ${{ secrets.CLOUDFLARE_R2_SKILLS_SK != '' }}
         run: |
-          if [ "$HAS_SKILLS_AK" != "$HAS_SKILLS_SK" ]; then
-            echo "::error::Incomplete skill catalog credentials. Configure both dedicated secrets."
+          if [[ "$HAS_SKILLS_AK" != true || "$HAS_SKILLS_SK" != true ]]; then
+            echo "::error::Configure both dedicated skill catalog credentials in skills-production-release."
             exit 1
-          fi
-          if [ "$HAS_SKILLS_AK" = false ]; then
-            warning='Dedicated skill credentials are absent. Falling back to shared desktop release credentials with broader R2 access.'
-            echo "::warning::$warning"
-            echo "**Warning** $warning" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Publish and verify public readback
@@ -80,8 +83,8 @@ jobs:
           OPENTV_R2_BUCKET: ${{ vars.CLOUDFLARE_R2_RELEASES_BUCKET }}
           OPENTV_R2_ENDPOINT: ${{ vars.CLOUDFLARE_R2_RELEASES_URL }}
           RELEASES_ORIGIN: ${{ vars.CLOUDFLARE_R2_RELEASES_PUBLIC_ORIGIN }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_SKILLS_AK || secrets.CLOUDFLARE_R2_RELEASES_AK }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SKILLS_SK || secrets.CLOUDFLARE_R2_RELEASES_SK }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_SKILLS_AK }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SKILLS_SK }}
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required
         run: |
           test "$OPENTV_R2_BUCKET" = open-design-releases

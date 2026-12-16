@@ -331,6 +331,8 @@ jobs:
           OPENTV_TEST_CONCURRENCY: ${{ steps.scope.outputs.run_browser == 'false' && '6' || '4' }}
         run: npm run test:offline
       - name: Desktop checks
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.scope.outputs.run_desktop != 'false' }}
         run: |
           npm --prefix desktop ci --no-audit --no-fund

@@ -20,12 +20,10 @@ on:
         default: prod
         options: [prod, test]
       mac_arm64_runner:
-        description: Apple silicon runner (opentv-macos-arm64 uses self-hosted Mac minis; select macos-15 or macos-26 for GitHub-hosted)
+        description: GitHub-hosted Apple silicon runner
         type: choice
-        default: opentv-macos-arm64
+        default: macos-15
         options:
-          - opentv-macos-arm64
-          - blacksmith-6vcpu-macos-15
           - macos-15
           - macos-26
       include_linux:
@@ -57,7 +55,15 @@ env:
   NOTARIZE: ${{ inputs.profile == 'release' && inputs.notarize }}
 
 jobs:
+  verify-environment:
+    permissions:
+      actions: read
+    uses: ./.github/workflows/verify-release-environment.yml
+    with:
+      environment: ${{ inputs.sign && (inputs.profile == 'release' || inputs.test_platform == 'mac-arm64') && 'macos-signing' || '' }}
+
   validate:
+    needs: verify-environment
     permissions:
       actions: read
     runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -102,13 +108,12 @@ jobs:
               throw new Error("WINDOWS_SIGNER must be none or ssign.");
             }
             const macHost = process.env.MAC_ARM64_RUNNER;
-            if (!["opentv-macos-arm64", "blacksmith-6vcpu-macos-15", "macos-15", "macos-26"].includes(macHost)) {
+            if (!["macos-15", "macos-26"].includes(macHost)) {
               throw new Error("Unsupported Apple silicon runner.");
             }
-            // Keep artifact names and prewarmed R2 keys tied to the OS image.
             const platforms = {
               windows: { runner: "windows-2025", arch: "x64", certum: signer === "ssign" },
-              "mac-arm64": { runner: macHost === "macos-26" ? "macos-26" : "macos-15", host: macHost, arch: "arm64" },
+              "mac-arm64": { runner: macHost, arch: "arm64" },
               linux: { runner: "ubuntu-24.04", arch: "x64" },
             };
             const include = [];
@@ -125,11 +130,11 @@ jobs:
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   package:
-    name: package (${{ matrix.host || matrix.runner }}, ${{ matrix.arch }})
+    name: package (${{ matrix.runner }}, ${{ matrix.arch }})
     needs: validate
     environment: >-
       ${{ matrix.certum && needs.validate.outputs.signing_ready == 'true' && 'windows-signing' ||
-          inputs.profile == 'release' && !matrix.certum && github.ref == 'refs/heads/main' && 'ci-cache-write' || '' }}
+          inputs.sign && startsWith(matrix.runner, 'macos-') && 'macos-signing' || '' }}
     concurrency:
       group: ${{ matrix.certum && 'opentv-windows-signing' || format('desktop-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.runner) }}
       # Serialize Certum sessions without evicting other pending releases.
@@ -137,16 +142,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.validate.outputs.matrix) }}
-    runs-on: >-
-      ${{
-        (matrix.host || matrix.runner) == 'opentv-macos-arm64' &&
-        ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'opentv-macos-arm64' || 'macos-15') ||
-        (matrix.host || matrix.runner)
-      }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
       OPENTV_API_ENV: ${{ inputs.api_env }}
     steps:
+      - name: Require a disposable GitHub-hosted Mac before signing
+        if: startsWith(matrix.runner, 'macos-') && inputs.sign
+        shell: bash
+        run: |
+          if [[ "$RUNNER_ENVIRONMENT" != github-hosted || "$RUNNER_OS" != macOS || "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Apple signing requires main and an ephemeral GitHub-hosted Mac."
+            exit 1
+          fi
       - name: Check Windows signing configuration
         if: runner.os == 'Windows'
         shell: pwsh
@@ -175,11 +183,34 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             desktop/package-lock.json
+      - name: Restore Electron cache from R2
+        shell: bash
+        env:
+          R2_CACHE_PUBLIC_ORIGIN: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_PUBLIC_ORIGIN }}
+          R2_CACHE_BUCKET: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_BUCKET }}
+          R2_CACHE_ENDPOINT: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_READ_AK }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_READ_SK }}
+        run: node scripts/ci/desktop-cache.ts restore electron
+      - name: Restore locked npm cache from R2 for signed builds
+        if: matrix.certum || (inputs.sign && runner.os == 'macOS')
+        shell: bash
+        env:
+          R2_CACHE_PUBLIC_ORIGIN: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_PUBLIC_ORIGIN }}
+          R2_CACHE_BUCKET: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_BUCKET }}
+          R2_CACHE_ENDPOINT: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_READ_AK }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_READ_SK }}
+        run: |
+          node scripts/ci/desktop-cache.ts restore npm
+          echo "npm_config_cache=$RUNNER_TEMP/opentv-npm" >> "$GITHUB_ENV"
       - name: Install locked dependencies and check the desktop
         shell: bash
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: |
-          npm ci --include=optional
-          npm --prefix desktop ci
+          npm ci --include=optional --prefer-offline
+          npm --prefix desktop ci --prefer-offline
           npm --prefix desktop run typecheck
           npm --prefix desktop run test:updates
       # Native media tools (ffmpeg + openh264 + zlib) are pinned by SHA-256 in
@@ -195,13 +226,7 @@ jobs:
           R2_CACHE_ENDPOINT: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_URL }}
           AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_READ_AK }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_READ_SK }}
-          MEDIA_KEY: ${{ matrix.runner }}-${{ matrix.arch }}-${{ hashFiles('desktop/scripts/media.sh', 'desktop/scripts/MEDIA.txt') }}
-        run: |
-          node scripts/ci/r2-cache.ts restore \
-            --channel release \
-            --namespace media \
-            --key "$MEDIA_KEY" \
-            --base-dir .
+        run: node scripts/ci/desktop-cache.ts restore media
       - name: Restore native media tools (GHA fallback)
         id: media_gha
         if: steps.media_r2.outputs.cache-hit != 'true' && (!matrix.certum && (!inputs.sign || runner.os != 'macOS'))
@@ -210,7 +235,7 @@ jobs:
           path: |
             desktop/.media
             desktop/media.sha256
-          key: media-v1-${{ matrix.runner }}-${{ matrix.arch }}-${{ hashFiles('desktop/scripts/media.sh', 'desktop/scripts/MEDIA.txt') }}
+          key: media-v2-${{ matrix.runner }}-${{ matrix.arch }}-${{ hashFiles('desktop/scripts/media.sh', 'desktop/scripts/MEDIA.txt') }}
       - name: Prepare MinGW
         if: steps.media_r2.outputs.cache-hit != 'true' && steps.media_gha.outputs.cache-hit != 'true' && runner.os == 'Windows'
         uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
@@ -242,44 +267,9 @@ jobs:
           CACHE_HIT: ${{ steps.media_r2.outputs.cache-hit == 'true' || steps.media_gha.outputs.cache-hit == 'true' }}
         run: |
           set -euo pipefail
-          node --input-type=module <<'JS'
-          import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
-          import { createHash } from 'node:crypto';
-          import assert from 'node:assert/strict';
-          const files = readdirSync('.media', { recursive: true, withFileTypes: true });
-          const hashes = files.filter(file => !file.isDirectory()).map(file => {
-            assert(file.isFile());
-            const path = file.parentPath + '/' + file.name;
-            return createHash('sha256').update(readFileSync(path)).digest('hex') + '  ' + path;
-          }).sort().join('\n');
-          if (process.env.CACHE_HIT === 'true') {
-            assert.equal(hashes, readFileSync('media.sha256', 'utf8'), 'Media cache checksum mismatch');
-          } else {
-            writeFileSync('media.sha256', hashes);
-          }
-          assert.equal(readFileSync('.media/platform', 'utf8').trim(), process.platform + '-' + process.arch);
-          assert.deepEqual(readFileSync('.media/MEDIA.txt'), readFileSync('scripts/MEDIA.txt'));
-          assert.deepEqual(readFileSync('.media/sources/media.sh'), readFileSync('scripts/media.sh'));
-          JS
+          node ../scripts/ci/verify-media-cache.ts
           .media/ffmpeg -hide_banner -encoders | grep libopenh264
           .media/ffprobe -version
-      - name: Save native media tools to R2
-        if: inputs.profile == 'release' && github.ref == 'refs/heads/main' && !matrix.certum && steps.media_r2.outputs.cache-hit != 'true'
-        shell: bash
-        env:
-          R2_CACHE_BUCKET: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_BUCKET }}
-          R2_CACHE_ENDPOINT: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_URL }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_WRITE_AK }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_WRITE_SK }}
-          MEDIA_KEY: ${{ matrix.runner }}-${{ matrix.arch }}-${{ hashFiles('desktop/scripts/media.sh', 'desktop/scripts/MEDIA.txt') }}
-        run: |
-          node scripts/ci/r2-cache.ts save \
-            --channel release \
-            --namespace media \
-            --key "$MEDIA_KEY" \
-            --base-dir . \
-            --path desktop/.media \
-            --path desktop/media.sha256
       - name: Cache verified media before packaging (GHA fallback)
         if: (!matrix.certum && (!inputs.sign || runner.os != 'macOS')) && steps.media_r2.outputs.cache-hit != 'true' && steps.media_gha.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -288,28 +278,6 @@ jobs:
             desktop/.media
             desktop/media.sha256
           key: ${{ steps.media_gha.outputs.cache-primary-key }}
-      - name: Restore Electron cache from R2
-        id: electron_r2
-        shell: bash
-        env:
-          R2_CACHE_PUBLIC_ORIGIN: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_PUBLIC_ORIGIN }}
-          R2_CACHE_BUCKET: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_BUCKET }}
-          R2_CACHE_ENDPOINT: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_URL }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_READ_AK }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_READ_SK }}
-          ELECTRON_KEY: ${{ matrix.runner }}-${{ matrix.arch }}-${{ hashFiles('desktop/package-lock.json') }}
-        run: |
-          case "$RUNNER_OS" in
-            Linux)   base_dir="$HOME/.cache" ;;
-            macOS)   base_dir="$HOME/Library/Caches" ;;
-            Windows) base_dir="$LOCALAPPDATA" ;;
-            *) echo "::error::Unsupported OS $RUNNER_OS"; exit 1 ;;
-          esac
-          node scripts/ci/r2-cache.ts restore \
-            --channel release \
-            --namespace electron \
-            --key "$ELECTRON_KEY" \
-            --base-dir "$base_dir"
       - name: Build application
         run: npm --prefix desktop run build
       - name: Package AppImage
@@ -399,6 +367,7 @@ jobs:
           CSC_LINK: ${{ secrets.APPLE_SIGNING_CERTIFICATE_BASE64 }}
           CSC_KEY_PASSWORD: ${{ secrets.APPLE_SIGNING_CERTIFICATE_PASSWORD }}
         run: |
+          source ../scripts/ci/macos-signing-temp.sh
           : "${CSC_LINK:?}" "${CSC_KEY_PASSWORD:?}"
           ./node_modules/.bin/electron-builder --mac --${{ matrix.arch }} -c.forceCodeSigning=true -c.mac.notarize=false --publish never
       - name: Sign and notarize macOS app and DMG
@@ -413,6 +382,7 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          source ../scripts/ci/macos-signing-temp.sh
           : "${CSC_LINK:?}" "${CSC_KEY_PASSWORD:?}" "${APPLE_ID:?}" "${APPLE_APP_SPECIFIC_PASSWORD:?}" "${APPLE_TEAM_ID:?}"
           # @electron/notarize appends the full Apple log to rejection errors.
           # Keep it local for ID lookup and print only the filtered issues below.
@@ -424,6 +394,7 @@ jobs:
           # avoiding two sequential Apple waits while keeping the ZIP as the updater payload.
           ./node_modules/.bin/electron-builder --mac dmg --${{ matrix.arch }} -c.forceCodeSigning=true \
             -c.mac.notarize=false -c.dmg.sign=true -c.dmg.writeUpdateInfo=false --publish never 2>&1 | capture_notarization
+          unset CSC_LINK CSC_KEY_PASSWORD
           shopt -s nullglob
           images=("$PWD"/release/*.dmg)
           if [[ ${#images[@]} -ne 1 || ! -s "${images[0]}" ]]; then
@@ -590,37 +561,6 @@ jobs:
             desktop/release/OpenDesign-TV-*-setup.exe
             desktop/release/OpenDesign-TV-*.blockmap
             desktop/release/latest*.yml
-      - name: Save Electron cache to R2
-        if: inputs.profile == 'release' && github.ref == 'refs/heads/main' && !matrix.certum && steps.electron_r2.outputs.cache-hit != 'true'
-        shell: bash
-        env:
-          R2_CACHE_BUCKET: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_BUCKET }}
-          R2_CACHE_ENDPOINT: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_URL }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_WRITE_AK }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_WRITE_SK }}
-          ELECTRON_KEY: ${{ matrix.runner }}-${{ matrix.arch }}-${{ hashFiles('desktop/package-lock.json') }}
-        run: |
-          case "$RUNNER_OS" in
-            Linux)
-              base_dir="$HOME/.cache"
-              paths=(--path electron --path electron-builder)
-              ;;
-            macOS)
-              base_dir="$HOME/Library/Caches"
-              paths=(--path electron --path electron-builder)
-              ;;
-            Windows)
-              base_dir="$LOCALAPPDATA"
-              paths=(--path electron/Cache --path electron-builder/Cache)
-              ;;
-            *) echo "::error::Unsupported OS $RUNNER_OS"; exit 1 ;;
-          esac
-          node scripts/ci/r2-cache.ts save \
-            --channel release \
-            --namespace electron \
-            --key "$ELECTRON_KEY" \
-            --base-dir "$base_dir" \
-            "${paths[@]}"
       - name: Show first-launch instructions for internal testers
         shell: bash
         if: (runner.os == 'macOS' && env.NOTARIZE != 'true') || (runner.os == 'Windows' && inputs.profile == 'test')

@@ -1,8 +1,6 @@
 name: Sync desktop release
 
 on:
-  release:
-    types: [published]
   workflow_call:
     inputs:
       tag:
@@ -23,15 +21,6 @@ on:
       notify:
         type: boolean
         default: false
-    secrets:
-      CLOUDFLARE_R2_RELEASES_AK:
-        required: false
-      CLOUDFLARE_R2_RELEASES_SK:
-        required: false
-      FEISHU_DESKTOP_NOTIFY_WEBHOOK:
-        required: false
-      FEISHU_DESKTOP_NOTIFY_SECRET:
-        required: false
   workflow_dispatch:
     inputs:
       tag:
@@ -70,6 +59,7 @@ on:
         type: boolean
 
 permissions:
+  actions: read
   contents: write
 
 # CopyObject cannot conditionally replace a destination. Serialize all writers,
@@ -79,16 +69,24 @@ concurrency:
   queue: max
 
 jobs:
+  verify-environment:
+    if: github.repository == 'nexu-io/opendesign-tv'
+    uses: ./.github/workflows/verify-release-environment.yml
+    with:
+      environment: "${{ !inputs.dry_run && 'desktop-production-release' || '' }}"
+
   sync:
+    needs: verify-environment
+    environment: "${{ !inputs.dry_run && 'desktop-production-release' || '' }}"
     if: github.repository == 'nexu-io/opendesign-tv'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
       DRY_RUN: ${{ inputs.dry_run || false }}
-      REQUIRE_SYNC: ${{ inputs.require_sync || github.event_name == 'release' }}
+      REQUIRE_SYNC: ${{ inputs.require_sync || inputs.notify }}
       REPLACE_EXISTING: ${{ inputs.replace_existing || false }}
-      PRUNE_GITHUB: ${{ vars.DESKTOP_RELEASE_PRUNE != 'false' && (github.event_name == 'release' || inputs.prune_github) }}
-      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      PRUNE_GITHUB: ${{ vars.DESKTOP_RELEASE_PRUNE != 'false' && inputs.prune_github }}
+      RELEASE_TAG: ${{ inputs.tag }}
       PUBLIC_ORIGIN: ${{ vars.CLOUDFLARE_R2_RELEASES_PUBLIC_ORIGIN }}
       STAGING_PERCENTAGE: ${{ inputs.staging_percentage }}
       FEEDS_ONLY: ${{ inputs.feeds_only }}
@@ -96,10 +94,10 @@ jobs:
       POINTER_CHANNEL: ${{ inputs.pointer_channel }}
       POINTERS_ONLY: ${{ github.event_name == 'workflow_dispatch' && (inputs.feeds_only || inputs.rollback_to != '') }}
     steps:
-      # Backfills can target tags that predate the sync scripts.
+      # Use the approved main revision even if main advances while awaiting review.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.dry_run && github.sha || 'main' }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -162,7 +160,7 @@ jobs:
           if-no-files-found: error
 
       - name: Notify Feishu if configured
-        if: env.DRY_RUN == 'false' && (github.event_name == 'release' || inputs.notify) && env.POINTERS_ONLY != 'true' && env.STAGING_PERCENTAGE == '' && vars.FEISHU_DESKTOP_NOTIFY_ENABLED == 'true'
+        if: env.DRY_RUN == 'false' && inputs.notify && env.POINTERS_ONLY != 'true' && env.STAGING_PERCENTAGE == '' && vars.FEISHU_DESKTOP_NOTIFY_ENABLED == 'true'
         env:
           NOTIFY_ENABLED: ${{ vars.FEISHU_DESKTOP_NOTIFY_ENABLED }}
           WEBHOOK: ${{ secrets.FEISHU_DESKTOP_NOTIFY_WEBHOOK }}

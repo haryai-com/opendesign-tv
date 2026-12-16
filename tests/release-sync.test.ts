@@ -47,8 +47,8 @@ test('desktop candidates default to signed and notarized Mac builds with Intel a
   const { inputs } = parse(readFileSync(workflow, 'utf8')).on.workflow_dispatch;
   assert.equal(inputs.sign.default, true);
   assert.equal(inputs.notarize.default, true);
-  assert.equal(inputs.mac_arm64_runner.default, 'opentv-macos-arm64');
-  assert.deepEqual(inputs.mac_arm64_runner.options, ['opentv-macos-arm64', 'blacksmith-6vcpu-macos-15', 'macos-15', 'macos-26']);
+  assert.equal(inputs.mac_arm64_runner.default, 'macos-15');
+  assert.deepEqual(inputs.mac_arm64_runner.options, ['macos-15', 'macos-26']);
   assert.equal(inputs.include_mac_x64.default, false);
   assert.equal(inputs.include_linux.default, false);
 });
@@ -521,7 +521,7 @@ test('manual backfills are silent by default and previews use the requested comm
   const inputs = workflow.on.workflow_dispatch.inputs;
   assert.equal(inputs.notify.default, false);
   assert.equal(inputs.prune_github.default, true);
-  assert.match(workflow.jobs.sync.env.PRUNE_GITHUB, /vars.DESKTOP_RELEASE_PRUNE != 'false' && \(github.event_name == 'release' \|\| inputs.prune_github\)/);
+  assert.match(workflow.jobs.sync.env.PRUNE_GITHUB, /vars.DESKTOP_RELEASE_PRUNE != 'false' && inputs.prune_github/);
   const cleanup = workflow.jobs.sync.steps.find((step: { run?: string }) => step.run?.endsWith('sync.ts prune'));
   assert.equal(cleanup.if, "env.DRY_RUN == 'false' && env.POINTERS_ONLY != 'true' && env.PRUNE_GITHUB == 'true' && steps.upload.outputs.synced == 'true'");
   assert.equal(cleanup.env.SYNCED, '${{ steps.upload.outputs.synced }}');
@@ -532,8 +532,8 @@ test('manual backfills are silent by default and previews use the requested comm
   assert.equal(inputs.dry_run.default, true);
   assert.equal(workflow.concurrency.queue, 'max');
   const steps = workflow.jobs.sync.steps;
-  assert.match(steps[0].with.ref, /inputs.dry_run && github.sha \|\| 'main'/);
-  assert.match(steps.at(-1).if, /env.DRY_RUN == 'false' && \(github.event_name == 'release' \|\| inputs.notify\)/);
+  assert.match(steps[0].with.ref, /github.sha/);
+  assert.match(steps.at(-1).if, /env.DRY_RUN == 'false' && inputs.notify/);
 });
 
 test('a rebuilt v0.1.0 replaces changed objects with their ETags and refreshes every stable pointer', async t => {

@@ -370,8 +370,8 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   };
 }
 
-async function main() {
-  const args = parseCliArgs(process.argv.slice(2));
+export async function runCacheCli(argv: string[]) {
+  const args = parseCliArgs(argv);
   if (args.command === 'restore') {
     const backend = resolveReadBackend(process.env);
     if (!backend) {
@@ -438,5 +438,5 @@ async function main() {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  await main();
+  await runCacheCli(process.argv.slice(2));
 }

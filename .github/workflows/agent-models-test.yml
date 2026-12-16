@@ -75,7 +75,8 @@ jobs:
     runs-on: >-
       ${{
         matrix.os == 'ubuntu-latest' && 'blacksmith-4vcpu-ubuntu-2404' ||
-        matrix.os == 'macos-latest' && ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'opentv-macos-arm64' || 'macos-latest') ||
+        matrix.os == 'macos-latest' && github.ref == 'refs/heads/main' &&
+        (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'opentv-macos-arm64' ||
         matrix.os
       }}
     timeout-minutes: 15

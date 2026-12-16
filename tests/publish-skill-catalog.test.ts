@@ -33,7 +33,7 @@ test('skill publication is manual, main-only and keeps credentials out of the de
   assert.equal(inputs.approved_sha.required, false);
   assert.equal(inputs.dry_run.type, 'boolean');
   assert.equal(inputs.dry_run.default, true);
-  assert.deepEqual(workflow.permissions, { contents: 'read' });
+  assert.deepEqual(workflow.permissions, { actions: 'read', contents: 'read' });
   const job = workflow.jobs.publish;
   assert.equal(job.if, "github.repository == 'nexu-io/opendesign-tv' && github.ref == 'refs/heads/main'");
   assert.equal(job.env.OPENTV_SKILLS_PREFIX, 'open-tv/skills');
@@ -55,12 +55,23 @@ test('skill publication is manual, main-only and keeps credentials out of the de
   assert.ok(steps.indexOf(approval) < steps.indexOf(credentials) && steps.indexOf(credentials) < steps.indexOf(live));
   assert.equal(credentials.env?.HAS_SKILLS_AK, "${{ secrets.CLOUDFLARE_R2_SKILLS_AK != '' }}");
   assert.equal(credentials.env?.HAS_SKILLS_SK, "${{ secrets.CLOUDFLARE_R2_SKILLS_SK != '' }}");
-  assert.equal(live.env?.AWS_ACCESS_KEY_ID, '${{ secrets.CLOUDFLARE_R2_SKILLS_AK || secrets.CLOUDFLARE_R2_RELEASES_AK }}');
-  assert.equal(live.env?.AWS_SECRET_ACCESS_KEY, '${{ secrets.CLOUDFLARE_R2_SKILLS_SK || secrets.CLOUDFLARE_R2_RELEASES_SK }}');
+  assert.equal(live.env?.AWS_ACCESS_KEY_ID, '${{ secrets.CLOUDFLARE_R2_SKILLS_AK }}');
+  assert.equal(live.env?.AWS_SECRET_ACCESS_KEY, '${{ secrets.CLOUDFLARE_R2_SKILLS_SK }}');
   assert.doesNotMatch(JSON.stringify(workflow, (_, value) => value === live || value === credentials ? undefined : value), /secrets\./);
   const summary = steps.find(step => step.run?.includes('jq -er'))!;
   assert.match(summary.run!, /approved_sha.*\.commit/);
   assert.match(summary.run!, /\.objectListSha256/);
+});
+
+test('live publication fails closed for missing or incomplete skill credentials', () => {
+  for (const ak of ['true', 'false']) {
+    for (const sk of ['true', 'false']) {
+      const { status } = spawnSync('bash', ['-e', '-c', credentials.run!], {
+        env: { HAS_SKILLS_AK: ak, HAS_SKILLS_SK: sk },
+      });
+      assert.equal(status === 0, ak === 'true' && sk === 'true');
+    }
+  }
 });
 
 test('missing, malformed, mismatched or stale approval fails before any R2 write', async () => {
@@ -86,23 +97,6 @@ test('missing, malformed, mismatched or stale approval fails before any R2 write
   await assert.rejects(run(commit, 'b'.repeat(40)), /stale commit/);
   assert.equal(remoteChecks, 1);
   assert.equal(writes, 0);
-});
-
-test('only a completely absent dedicated pair permits fallback and warns in the run summary', async t => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'skill-credentials-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const summary = path.join(dir, 'summary.md');
-  await writeFile(summary, '');
-  const check = (ak: boolean, sk: boolean) => spawnSync('bash', ['-e', '-c', credentials.run!], {
-    env: { HAS_SKILLS_AK: String(ak), HAS_SKILLS_SK: String(sk), GITHUB_STEP_SUMMARY: summary },
-    encoding: 'utf8',
-  });
-  assert.equal(check(true, true).status, 0);
-  assert.equal(check(true, false).status, 1);
-  assert.equal(check(false, true).status, 1);
-  assert.equal(await readFile(summary, 'utf8'), '');
-  assert.equal(check(false, false).status, 0);
-  assert.match(await readFile(summary, 'utf8'), /Warning.*shared desktop release credentials/);
 });
 
 test('offline preview lists exactly the keys and SHA-256 digests verified during promotion', async () => {

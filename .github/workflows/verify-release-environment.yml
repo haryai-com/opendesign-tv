@@ -1,0 +1,35 @@
+name: Verify release environment
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+
+permissions:
+  actions: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Referencing a missing environment on a job would silently create it unprotected.
+      - name: Require main, deployment branch restrictions and required reviewers
+        if: inputs.environment != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Run from the main branch to use $ENVIRONMENT."
+            exit 1
+          fi
+          if ! gh api "repos/$GITHUB_REPOSITORY/environments/$ENVIRONMENT" |
+            jq -e '.deployment_branch_policy.custom_branch_policies == true and
+              any(.protection_rules[]; .type == "required_reviewers" and (.reviewers | length) > 0)' >/dev/null; then
+            echo "::error::Configure $ENVIRONMENT with required reviewers and a main-only deployment policy first."
+            exit 1
+          fi

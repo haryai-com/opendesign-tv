@@ -358,5 +358,6 @@ test('workflow keeps replacement opt-in and mutually exclusive with draft creati
     replace_existing: '${{ inputs.replace_existing }}', require_sync: true });
   const target = parse(readFileSync(new URL('../.github/workflows/release-sync.yml', import.meta.url), 'utf8'));
   assert.equal(target.on.workflow_call.inputs.dry_run.default, true);
-  assert.deepEqual(Object.keys(sync.secrets).sort(), Object.keys(target.on.workflow_call.secrets).sort());
+  assert.equal(sync.secrets, undefined);
+  assert.equal(target.on.workflow_call.secrets, undefined);
 });

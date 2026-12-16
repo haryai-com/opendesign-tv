@@ -6,6 +6,8 @@ on:
   push:
     branches: [main]
     paths:
+      - package-lock.json
+      - desktop/package-lock.json
       - desktop/scripts/media.sh
       - desktop/scripts/MEDIA.txt
   workflow_dispatch:
@@ -14,6 +16,10 @@ on:
         description: Delete GitHub Actions caches belonging to closed pull requests
         type: boolean
         default: true
+      warm_electron_cache:
+        description: Warm Electron, electron-builder and locked npm dependencies on all native platforms
+        type: boolean
+        default: false
       warm_media_cache:
         description: Pre-build and upload native media tools to the R2 release channel
         type: boolean
@@ -82,7 +88,7 @@ jobs:
         github.event_name == 'push' ||
         (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.warm_media_cache == true)
       )
-    name: warm-media (${{ matrix.host || matrix.runner }}, ${{ matrix.arch }})
+    name: warm-media (${{ matrix.runner }}, ${{ matrix.arch }})
     environment: ci-cache-write
     strategy:
       fail-fast: false
@@ -93,16 +99,10 @@ jobs:
           - runner: windows-2025
             arch: x64
           - runner: macos-15
-            host: opentv-macos-arm64
             arch: arm64
           - runner: macos-15-intel
             arch: x64
-    runs-on: >-
-      ${{
-        (matrix.host || matrix.runner) == 'opentv-macos-arm64' &&
-        ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'opentv-macos-arm64' || 'macos-15') ||
-        (matrix.host || matrix.runner)
-      }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,13 +121,7 @@ jobs:
           R2_CACHE_ENDPOINT: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_URL }}
           AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_READ_AK || secrets.CLOUDFLARE_R2_CI_CACHE_WRITE_AK }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_READ_SK || secrets.CLOUDFLARE_R2_CI_CACHE_WRITE_SK }}
-          MEDIA_KEY: ${{ matrix.runner }}-${{ matrix.arch }}-${{ hashFiles('desktop/scripts/media.sh', 'desktop/scripts/MEDIA.txt') }}
-        run: |
-          node scripts/ci/r2-cache.ts restore \
-            --channel release \
-            --namespace media \
-            --key "$MEDIA_KEY" \
-            --base-dir .
+        run: node scripts/ci/desktop-cache.ts restore media
       - name: Prepare MinGW
         if: steps.media_r2.outputs.cache-hit != 'true' && runner.os == 'Windows'
         uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
@@ -158,21 +152,7 @@ jobs:
         working-directory: desktop
         run: |
           set -euo pipefail
-          node --input-type=module <<'JS'
-          import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
-          import { createHash } from 'node:crypto';
-          import assert from 'node:assert/strict';
-          const files = readdirSync('.media', { recursive: true, withFileTypes: true });
-          const hashes = files.filter(file => !file.isDirectory()).map(file => {
-            assert(file.isFile());
-            const path = file.parentPath + '/' + file.name;
-            return createHash('sha256').update(readFileSync(path)).digest('hex') + '  ' + path;
-          }).sort().join('\n');
-          writeFileSync('media.sha256', hashes);
-          assert.equal(readFileSync('.media/platform', 'utf8').trim(), process.platform + '-' + process.arch);
-          assert.deepEqual(readFileSync('.media/MEDIA.txt'), readFileSync('scripts/MEDIA.txt'));
-          assert.deepEqual(readFileSync('.media/sources/media.sh'), readFileSync('scripts/media.sh'));
-          JS
+          node ../scripts/ci/verify-media-cache.ts
           .media/ffmpeg -hide_banner -encoders | grep libopenh264
           .media/ffprobe -version
       - name: Upload verified media tools to R2 release channel
@@ -183,13 +163,87 @@ jobs:
           R2_CACHE_ENDPOINT: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_URL }}
           AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_WRITE_AK }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_WRITE_SK }}
-          MEDIA_KEY: ${{ matrix.runner }}-${{ matrix.arch }}-${{ hashFiles('desktop/scripts/media.sh', 'desktop/scripts/MEDIA.txt') }}
+        run: node scripts/ci/desktop-cache.ts save media
+
+  warm-electron-cache:
+    if: >-
+      github.repository == 'nexu-io/opendesign-tv' && (
+        github.event_name == 'push' ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.warm_electron_cache == true)
+      )
+    name: warm-electron (${{ matrix.runner }}, ${{ matrix.arch }})
+    environment: ci-cache-write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x64
+          - runner: windows-2025
+            arch: x64
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check existing Electron cache
+        id: electron
+        shell: bash
+        env:
+          R2_CACHE_PUBLIC_ORIGIN: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_PUBLIC_ORIGIN }}
+          R2_CACHE_BUCKET: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_BUCKET }}
+          R2_CACHE_ENDPOINT: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_READ_AK || secrets.CLOUDFLARE_R2_CI_CACHE_WRITE_AK }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_READ_SK || secrets.CLOUDFLARE_R2_CI_CACHE_WRITE_SK }}
+        run: node scripts/ci/desktop-cache.ts restore electron
+      - name: Check existing npm cache
+        id: npm
+        shell: bash
+        env:
+          R2_CACHE_PUBLIC_ORIGIN: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_PUBLIC_ORIGIN }}
+          R2_CACHE_BUCKET: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_BUCKET }}
+          R2_CACHE_ENDPOINT: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_READ_AK || secrets.CLOUDFLARE_R2_CI_CACHE_WRITE_AK }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_READ_SK || secrets.CLOUDFLARE_R2_CI_CACHE_WRITE_SK }}
+        run: node scripts/ci/desktop-cache.ts restore npm
+      - name: Install locked dependencies without running install scripts
+        if: steps.npm.outputs.cache-hit != 'true' || steps.electron.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          npm_config_cache: ${{ runner.temp }}/opentv-npm
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: |
-          node scripts/ci/r2-cache.ts save \
-            --channel release \
-            --namespace media \
-            --key "$MEDIA_KEY" \
-            --base-dir . \
-            --path desktop/.media \
-            --path desktop/media.sha256 \
-            --strict
+          npm ci --include=optional --ignore-scripts --no-audit --no-fund --prefer-offline
+          npm --prefix desktop ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Upload only the npm content cache
+        if: steps.npm.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          R2_CACHE_BUCKET: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_BUCKET }}
+          R2_CACHE_ENDPOINT: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_WRITE_AK }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_WRITE_SK }}
+        run: node scripts/ci/desktop-cache.ts save npm
+      - name: Populate Electron and packaging tools with an unsigned sample
+        if: steps.electron.outputs.cache-hit != 'true'
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: node desktop/scripts/warm-electron-cache.mjs
+      - name: Upload Electron and packaging tool caches
+        if: steps.electron.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          R2_CACHE_BUCKET: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_BUCKET }}
+          R2_CACHE_ENDPOINT: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_WRITE_AK }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_CI_CACHE_WRITE_SK }}
+        run: node scripts/ci/desktop-cache.ts save electron

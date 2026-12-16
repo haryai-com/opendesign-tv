@@ -26,17 +26,16 @@ test('release keeps both default platforms, optional architectures and signing c
   assert.equal(inputs.profile.default, 'release');
   assert.equal(inputs.api_env.default, 'prod');
   assert.equal(inputs.enable_pricing, undefined);
-  assert.equal(inputs.mac_arm64_runner.default, 'opentv-macos-arm64');
+  assert.equal(inputs.mac_arm64_runner.default, 'macos-15');
   assert.deepEqual(matrix(), [
     { runner: 'windows-2025', arch: 'x64', certum: true },
-    { runner: 'macos-15', host: 'opentv-macos-arm64', arch: 'arm64' },
+    { runner: 'macos-15', arch: 'arm64' },
   ]);
   const full = matrix({ INCLUDE_MAC_X64: 'true', INCLUDE_LINUX: 'true', MAC_ARM64_RUNNER: 'macos-26' });
   assert.deepEqual(full.map((job: { runner: string }) => job.runner),
     ['windows-2025', 'macos-26', 'macos-15-intel', 'ubuntu-24.04']);
-  assert.equal(full[1].host, 'macos-26');
-  assert.equal(matrix({ MAC_ARM64_RUNNER: 'blacksmith-6vcpu-macos-15' })[1].host, 'blacksmith-6vcpu-macos-15');
-  assert.equal(matrix({ MAC_ARM64_RUNNER: 'macos-15' })[1].host, 'macos-15');
+  assert.throws(() => matrix({ MAC_ARM64_RUNNER: 'opentv-macos-arm64' }));
+  assert.throws(() => matrix({ MAC_ARM64_RUNNER: 'blacksmith-6vcpu-macos-15' }));
   assert.throws(() => matrix({ MAC_ARM64_RUNNER: 'invalid' }));
   assert.throws(() => matrix({ SIGN: 'false' }));
   assert.throws(() => matrix({ WINDOWS_SIGNER: 'invalid' }));
@@ -49,7 +48,7 @@ test('test builds exactly the selected platform without Certum, Intel or notariz
     SIGN: sign, NOTARIZE: 'false',
   });
   assert.deepEqual(single('windows'), [{ runner: 'windows-2025', arch: 'x64', certum: false }]);
-  assert.deepEqual(single('mac-arm64'), [{ runner: 'macos-15', host: 'opentv-macos-arm64', arch: 'arm64' }]);
+  assert.deepEqual(single('mac-arm64'), [{ runner: 'macos-15', arch: 'arm64' }]);
   assert.deepEqual(single('linux'), [{ runner: 'ubuntu-24.04', arch: 'x64' }]);
   assert.throws(() => single('mac-arm64', 'false'));
   assert.throws(() => single('mac-x64'));
@@ -61,7 +60,7 @@ test('test builds exactly the selected platform without Certum, Intel or notariz
   assert.match(steps[index('Sign macOS app without notarization')].if, /inputs.sign && env.NOTARIZE != 'true'/);
   assert.match(steps[index('Sign and notarize macOS app and DMG')].if, /inputs.sign && env.NOTARIZE == 'true'/);
   const upload = index('Upload candidates and update metadata');
-  assert.ok(index('Verify candidate files and update metadata') < upload && upload < index('Save Electron cache to R2'));
+  assert.ok(index('Verify candidate files and update metadata') < upload);
 });
 
 test('only branch builds outside main supersede each other and pending signers queue', () => {

@@ -83,7 +83,7 @@ gh workflow run publish-skill-catalog.yml --ref main -f dry_run=false \
   -f approved_sha='<full SHA from the approved preview>'
 ```
 
-The publish step prefers `CLOUDFLARE_R2_SKILLS_AK` and `CLOUDFLARE_R2_SKILLS_SK`. Restrict this pair to writes under `open-tv/skills/`. A partial pair stops the job. If both are absent, the workflow warns in the job summary and falls back to the broader desktop release credentials `CLOUDFLARE_R2_RELEASES_AK` and `CLOUDFLARE_R2_RELEASES_SK`. A failed request with dedicated credentials never retries with shared credentials.
+Live publication requires approval in the main-only `skills-production-release` environment. Configure both `CLOUDFLARE_R2_SKILLS_AK` and `CLOUDFLARE_R2_SKILLS_SK` there and remove repository or organization copies. Either missing secret stops publication. Verify the credentials can write only under `open-tv/skills/`. If your storage policy grants access to the entire shared bucket, keep live publication disabled until the storage administrator provides an isolated write path. Never reuse desktop release keys.
 
 The destination uses repository variables `CLOUDFLARE_R2_RELEASES_URL` (R2 S3 endpoint), `CLOUDFLARE_R2_RELEASES_BUCKET` (must equal `open-design-releases`) and `CLOUDFLARE_R2_RELEASES_PUBLIC_ORIGIN` (must equal `https://releases.open-design.ai`).
 

@@ -41,7 +41,14 @@ concurrency:
   queue: max
 
 jobs:
+  verify-environment:
+    uses: ./.github/workflows/verify-release-environment.yml
+    with:
+      environment: "${{ !inputs.dry_run && 'desktop-production-release' || '' }}"
+
   release:
+    needs: verify-environment
+    environment: "${{ !inputs.dry_run && 'desktop-production-release' || '' }}"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -114,8 +121,3 @@ jobs:
       notify: true
       replace_existing: ${{ inputs.replace_existing }}
       require_sync: true
-    secrets:
-      CLOUDFLARE_R2_RELEASES_AK: ${{ secrets.CLOUDFLARE_R2_RELEASES_AK }}
-      CLOUDFLARE_R2_RELEASES_SK: ${{ secrets.CLOUDFLARE_R2_RELEASES_SK }}
-      FEISHU_DESKTOP_NOTIFY_WEBHOOK: ${{ secrets.FEISHU_DESKTOP_NOTIFY_WEBHOOK }}
-      FEISHU_DESKTOP_NOTIFY_SECRET: ${{ secrets.FEISHU_DESKTOP_NOTIFY_SECRET }}
